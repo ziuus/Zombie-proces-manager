@@ -60,6 +60,7 @@ enum AppMode {
 #[derive(Clone)]
 struct ProcessInfo {
     pid: u32,
+    start_time: u64,
     name: String,
     memory_mb: f64,
     ports: Vec<u16>,
@@ -193,6 +194,7 @@ impl App {
 
             all_procs.push(ProcessInfo {
                 pid: pid_u32,
+                start_time: process.start_time(),
                 name: process.name().to_string_lossy().into_owned(),
                 memory_mb: process.memory() as f64 / 1024.0 / 1024.0,
                 ports: self.port_map.get(&pid_u32).cloned().unwrap_or_default(),
@@ -216,23 +218,29 @@ impl App {
             ViewMode::All => all_procs,
         };
 
-        self.items = filtered;
+        self.replace_visible_processes(filtered);
+    }
+
+    fn replace_visible_processes(&mut self, refreshed: Vec<ProcessInfo>) {
+        let selected = self
+            .state
+            .selected()
+            .and_then(|index| self.items.get(index))
+            .map(|process| (process.pid, process.start_time));
+
+        self.items = refreshed;
         self.items.sort_by(|a, b| {
             b.memory_mb
                 .partial_cmp(&a.memory_mb)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // Fix selection bounds
-        if self.items.is_empty() {
-            self.state.select(None);
-        } else if let Some(i) = self.state.selected() {
-            if i >= self.items.len() {
-                self.state.select(Some(self.items.len() - 1));
-            }
-        } else {
-            self.state.select(Some(0));
-        }
+        // Never silently select a different process as memory rankings change.
+        self.state.select(selected.and_then(|identity| {
+            self.items
+                .iter()
+                .position(|process| (process.pid, process.start_time) == identity)
+        }));
     }
 
     fn refresh_port_map(&mut self) {
@@ -470,8 +478,10 @@ fn ui(f: &mut Frame, app: &mut App) {
         }
     } else if let Some((msg, _)) = &app.status_msg {
         format!(" {}", msg)
+    } else if app.items.is_empty() {
+        " No matching processes  |  [R] Refresh  [Q] Exit".to_string()
     } else {
-        " [R] Refresh  [Q] Exit".to_string()
+        " Use ↑/↓ to select a process  |  [R] Refresh  [Q] Exit".to_string()
     };
 
     let footer = Paragraph::new(footer_text)
@@ -508,10 +518,6 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> Result<()> {
     app.refresh_data();
 
     loop {
-        terminal
-            .draw(|f| ui(f, &mut app))
-            .map_err(|e| anyhow::anyhow!("render error: {e}"))?;
-
         // Auto-refresh every 5s
         if app.last_refresh.elapsed() > Duration::from_secs(5) {
             app.remove_dead_tracked();
@@ -525,6 +531,10 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> Result<()> {
         {
             app.status_msg = None;
         }
+
+        terminal
+            .draw(|f| ui(f, &mut app))
+            .map_err(|e| anyhow::anyhow!("render error: {e}"))?;
 
         if !event::poll(Duration::from_millis(200)).context("event poll")? {
             continue;
@@ -624,4 +634,90 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn row(pid: u32, start_time: u64, memory_mb: f64) -> ProcessInfo {
+        ProcessInfo {
+            pid, start_time, memory_mb,
+            name: format!("fictional-{pid}"), ports: Vec::new(), path: String::new(),
+            is_tracked: false, is_orphan: true,
+        }
+    }
+
+    // Do not read live process data or send any signals.
+    fn app(items: Vec<ProcessInfo>, selection: Option<usize>) -> App {
+        let mut state = ListState::default();
+        state.select(selection);
+        App {
+            state,
+            items,
+            system: System::new(),
+            last_refresh: Instant::now(),
+            port_map: HashMap::new(),
+            view_mode: ViewMode::Orphans,
+            app_mode: AppMode::Normal,
+            launch_input: String::new(),
+            tracked: Vec::new(),
+            status_msg: None,
+            config: Config::default(),
+            resolved_filters: Vec::new(),
+        }
+    }
+
+    fn selected_pid(app: &App) -> Option<u32> {
+        app.state.selected().and_then(|index| app.items.get(index)).map(|row| row.pid)
+    }
+
+    #[test]
+    fn refresh_keeps_process_when_ram_ranking_changes() {
+        let mut app = app(vec![row(42, 10, 200.), row(71, 11, 100.)], Some(0));
+        app.replace_visible_processes(vec![row(42, 10, 70.), row(71, 11, 300.)]);
+        assert_eq!(app.state.selected(), Some(1));
+        assert_eq!(selected_pid(&app), Some(42));
+    }
+
+    #[test]
+    fn refresh_clears_disappeared_selection_until_navigation() {
+        let mut app = app(vec![row(42, 10, 200.), row(71, 11, 100.)], Some(0));
+        app.replace_visible_processes(vec![row(71, 11, 300.)]);
+        assert_eq!(selected_pid(&app), None);
+        app.replace_visible_processes(vec![row(71, 11, 301.)]);
+        assert_eq!(selected_pid(&app), None);
+        app.next();
+        assert_eq!(selected_pid(&app), Some(71));
+    }
+
+    #[test]
+    fn refresh_does_not_select_a_new_process_with_reused_pid() {
+        let mut app = app(vec![row(42, 10, 200.)], Some(0));
+        app.replace_visible_processes(vec![row(42, 20, 300.)]);
+        assert_eq!(selected_pid(&app), None);
+    }
+
+    #[test]
+    fn first_refresh_leaves_termination_target_unselected() {
+        let mut app = app(vec![], None);
+        app.replace_visible_processes(vec![row(42, 10, 100.)]);
+        assert_eq!(selected_pid(&app), None);
+        app.previous();
+        assert_eq!(selected_pid(&app), Some(42));
+    }
+
+    #[test]
+    fn empty_refresh_clears_selection() {
+        let mut app = app(vec![row(42, 10, 100.)], Some(0));
+        app.replace_visible_processes(vec![]);
+        assert_eq!(selected_pid(&app), None);
+    }
+
+    #[test]
+    fn invalid_old_selection_is_not_replaced_by_an_unrelated_row() {
+        let mut app = app(vec![row(42, 10, 100.)], Some(5));
+        app.replace_visible_processes(vec![row(71, 11, 300.)]);
+        assert_eq!(selected_pid(&app), None);
+    }
 }
