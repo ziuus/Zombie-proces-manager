@@ -30,6 +30,8 @@ A high-performance, lightweight terminal utility built in Rust to detect, monito
 | `r` | Manual refresh |
 | `q` / `Esc` | Exit application |
 
+Use the navigation keys to select a process before terminating it. A refresh keeps the selected process even if memory usage changes its position. If the process is no longer visible, select a new row explicitly.
+
 When in launch input mode (`a`):
 - Type any shell command (supports pipes, redirects, etc.)
 - `Enter` to launch, `Esc` to cancel
